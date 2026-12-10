@@ -16,33 +16,53 @@ When a program run by the user starts listening on a non-loopback address, and t
 ## Current prototype (flavour A: bpftrace + Python)
 
 ```
-bind.bt (bpftrace, root)  --stdout TSV-->  portwatchd.py (root)  --JSON lines-->  /run/portwatch/events.sock (root:wheel 0660)
-                                                                                      |
-                                                       portwatch-client.py (user) <---+   filters uid == self, drops loopback
+events.bt (bpftrace, root) --stdout TSV--> portwatchd.py (root) --JSON lines--> /run/portwatch/events.sock (0666)
+                                                                                    |
+                                          portwatch-client.py (user)  <-------------+  daemon sends only the peer's uid
 ```
 
-- Probe: tracepoint `syscalls:sys_enter_bind`; reads the `sockaddr` (v4/v6), emits pid, uid,
-  address, port, comm. Port 0 (ephemeral client binds) is dropped in the probe.
-- Tested: public TCP, loopback TCP, public UDP, IPv6 `::`. The loopback one was filtered; the other
-  three arrived at the client.
+- Probe `prototype/events.bt`: `tracepoint:sock:inet_sock_set_state` (newstate TCP_LISTEN, protocol
+  TCP) and `kprobe:inet_bind` / `inet6_bind` (socket protocol UDP). Both are limited to the host
+  network namespace by comparing `sk->__sk_common.skc_net.net->ns.inum` with the init netns inode.
+- Daemon: identifies each client with `SO_PEERCRED` and sends only that uid's events; drops
+  loopback and port 0; maps `::ffff:a.b.c.d` to IPv4; suppresses repeats of the same
+  (uid, proto, addr, port) for 10 s; on client connect sends a fresh scan of `/proc/net/{tcp,tcp6,udp,udp6}`
+  (TCP state LISTEN, UDP state 7) filtered to that uid. Scan events have no pid/comm (`?`).
+- Test: `sudo python3 tests/test_portwatch.py` in the VM. **Verified in VM** (Omarchy 4.6.0, kernel
+  7.3.6, bpftrace 0.27.1): PASS.
 - Why this flavour first: Omarchy is bash + Python + QML (about 364 of ~400 sampled `bin/`
   scripts are bash, 34 are Python, no Rust or BPF found in `/usr/share/omarchy`; its own polkit
   plugin ships a Python helper, `requester.py`). `bpftrace` is a normal repo package.
 
-### Known limits of the prototype
+### Limits of the first prototype, and their status
 
-1. Cannot tell TCP from UDP (`sys_enter_bind` has no protocol). 8000/tcp and 9000/udp look alike.
-2. Fires on `bind`, not `listen`. A bound-but-not-listening TCP socket is reported.
-3. Misses listeners that existed before the service started (no initial scan).
-4. The socket is readable by all of `wheel`; the client filters by uid, the server does not.
-5. Does not look at network namespaces: a container binding in its own netns is reported as if
-   it were on the host.
-6. `bpftrace` compiles the script with LLVM at every start (a second or two) and needs BTF.
-7. Does not check `ufw` rules; no open/close logic; no persistence of timed rules.
+| # | Limit | Status |
+|---|---|---|
+| 1 | TCP and UDP not distinguishable | **Fixed** (verified in VM): events carry `proto`. |
+| 2 | Fired on `bind`, not `listen` | **Fixed for TCP** (verified): bound-only TCP port 8004 is not reported. UDP has no listen state, so any UDP `bind` to a non-zero port is reported (it may still fail later, e.g. EADDRINUSE: the hook runs before the bind). |
+| 3 | No initial scan | **Fixed** (verified): a listener opened before the client connected is reported from `/proc/net`. Done per client connect rather than once at start, so it is always current. Scan events lack pid and comm. |
+| 4 | Socket readable by all of `wheel` | **Fixed** (verified): socket is 0666 in a 0755 dir, the daemon filters by `SO_PEERCRED` uid. A root-owned listener was not delivered to uid 1000. |
+| 5 | Network namespaces ignored | **Fixed for the tested case** (verified): a listener in an `unshare -n` netns (TCP 8005, UDP 9003) was not reported. The scan reads the daemon's own netns only. Not tested: real containers (podman/docker), whose published ports appear as host-side listeners (docker-proxy or netavark/nft DNAT), not as binds. |
+| 6 | bpftrace compile time, needs BTF | Still open (about 1 s start; the test waits 8 s to be safe). |
+| 7 | No ufw check, no open/close | Still open (not in scope of this step). |
+| 8 | Dedupe and IPv4-mapped IPv6 | **Fixed** (verified): `::ffff:0.0.0.0` is reported as `0.0.0.0`; open/close/open on one port within 10 s gives one event. |
+
+### What was learned
+
+- `inet_sock_set_state` carries sport, family, protocol, saddr/saddr_v6, but not the netns; the
+  netns is read from `skaddr` through BTF (`struct sock`). Pid, uid, comm are those of the process
+  calling `listen()`, because the state change happens in its context.
+- The init netns inode is `4026531833` (`0xEFFFFFF9`) on this kernel, not a value to guess: read
+  `/proc/self/ns/net`. It is a fixed kernel constant, so it is hard-coded in the probe.
+- `kprobe:inet_bind` and `inet6_bind` exist and `((struct socket *)arg0)->sk->sk_protocol` works
+  under bpftrace. `fentry:inet_bind` also lists but was not used. `udp_lib_get_port` was not tried.
+- bpftrace buffers stdout when it writes to a file; kill it with SIGINT (not SIGKILL) to flush. A pipe (as the daemon uses) is fine.
+- `unshare -n` as a normal user fails here (EPERM); the test creates the netns as root.
+- `SO_PEERCRED` is read from the accepted asyncio transport's socket.
 
 ## Roadmap to a robust version
 
-### 1. Better kernel hooks (not yet tried)
+### 1. Better kernel hooks (the first two rows were tried, see above; the rest not)
 
 | Hook | Gives | Notes |
 |---|---|---|
@@ -75,14 +95,11 @@ dropped events. With `bpftrace` this stays TSV; the struct arrives with flavour 
 
 ### 4. Daemon
 
-- Initial scan of `/proc/net/{tcp,tcp6,udp,udp6}` (or `ss -tulnH`) at start, so existing listeners
-  are known; then BPF events keep it current.
-- Deliver per user: accept with `SO_PEERCRED` and send only that uid's events (fixes limit 4), or
-  create `/run/user/<uid>/portwatch.sock` per active user. Drop group-wide access.
+- Initial scan and per-user delivery via `SO_PEERCRED`: done in the prototype (see above).
 - Systemd unit hardening: `NoNewPrivileges`, `ProtectSystem=strict`, `ProtectHome`, `PrivateTmp`,
   `CapabilityBoundingSet=CAP_BPF CAP_PERFMON` (+ `CAP_SYS_RESOURCE` on older kernels), restricted
   address families. Needs verification; BPF loading may need more.
-- Rate-limit and dedupe by (uid, proto, addr, port); ignore events from containers' netns.
+- Dedupe by (uid, proto, addr, port) and host-netns filter: done. Still open: a longer-term rate limit and per-app "never ask again".
 
 ### 5. Policy and opening ports
 
@@ -115,7 +132,7 @@ dropped events. With `bpftrace` this stays TSV; the struct arrives with flavour 
 
 ## Open questions
 
-- Which hook gives the best TCP/UDP split with the least code (see section 1)? Untested.
+- Is `kprobe:inet_bind` stable across kernels (renamed `inet_bind_sk` appears in the list)? Only 7.3.6 tested. A cgroup `bind4/bind6` hook would be a stable API but was not tried.
 - Repo and package home for this (separate repo, or Omarchy upstream proposal).
 - Does the Omarchy ufw setup allow reading rules without root, or do we always go via pkexec?
 - Should the plugin offer "open" at all, or only notify? Opening is a security decision.
