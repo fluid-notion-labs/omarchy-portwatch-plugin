@@ -6,6 +6,9 @@ from `omarchy-passwordless-approval-plugin` for the root step.
 
 Status: **design note + throwaway prototype only. Nothing is installable yet.**
 
+Scope for now: **TCP listeners only.** UDP is detected by the prototype but not trusted yet (the bind
+event fires before the bind succeeds, and there is no UDP listen state); see the design note.
+
 - [docs/DESIGN-BPF.md](docs/DESIGN-BPF.md): goal, prototype, limits, and the roadmap (bpftrace now;
   C probe with a stable-Rust or C loader later; no Rust-nightly).
 - [prototype/](prototype/): `events.bt` (bpftrace probe), `portwatchd.py` (root forwarder),

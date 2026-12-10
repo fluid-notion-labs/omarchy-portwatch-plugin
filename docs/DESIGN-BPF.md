@@ -5,6 +5,11 @@ Status: **idea + working prototype, not part of the approval plugin**. Prototype
 Omarchy 4.6.0 VM (kernel 7.3.6, `bpftrace` 0.27). The consumer of the consent step is the
 sibling repo `omarchy-passwordless-approval-plugin` (Approve toast).
 
+## Scope decision
+
+TCP only for now (decided by the maintainer). The UDP probe stays in the prototype for later but
+its events are not acted on; the open UDP issues are listed below.
+
 ## Goal
 
 When a program run by the user starts listening on a non-loopback address, and the firewall
