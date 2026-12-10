@@ -1,0 +1,36 @@
+// Emits: EV <kind> <pid> <uid> <family> <proto> <addr> <port> <comm>
+// kind: LISTEN (TCP listen) or BIND (UDP bind). Host network namespace only.
+#define INIT_NETNS 4026531833
+
+tracepoint:sock:inet_sock_set_state
+/args->newstate == 10 && args->protocol == 6/
+{
+  $sk = (struct sock *)args->skaddr;
+  if ($sk->__sk_common.skc_net.net->ns.inum == INIT_NETNS) {
+    if (args->family == 2) {
+      printf("EV\tLISTEN\t%d\t%d\tv4\ttcp\t%s\t%d\t%s\n", pid, uid, ntop(args->saddr), args->sport, comm);
+    } else {
+      printf("EV\tLISTEN\t%d\t%d\tv6\ttcp\t%s\t%d\t%s\n", pid, uid, ntop(args->saddr_v6), args->sport, comm);
+    }
+  }
+}
+
+kprobe:inet_bind
+{
+  $sk = ((struct socket *)arg0)->sk;
+  $in = (struct sockaddr_in *)arg1;
+  if ($sk->sk_protocol == 17 && $sk->__sk_common.skc_net.net->ns.inum == INIT_NETNS) {
+    $p = ($in->sin_port >> 8) | (($in->sin_port & 0xff) << 8);
+    if ($p != 0) { printf("EV\tBIND\t%d\t%d\tv4\tudp\t%s\t%d\t%s\n", pid, uid, ntop($in->sin_addr.s_addr), $p, comm); }
+  }
+}
+
+kprobe:inet6_bind
+{
+  $sk = ((struct socket *)arg0)->sk;
+  $in6 = (struct sockaddr_in6 *)arg1;
+  if ($sk->sk_protocol == 17 && $sk->__sk_common.skc_net.net->ns.inum == INIT_NETNS) {
+    $p = ($in6->sin6_port >> 8) | (($in6->sin6_port & 0xff) << 8);
+    if ($p != 0) { printf("EV\tBIND\t%d\t%d\tv6\tudp\t%s\t%d\t%s\n", pid, uid, ntop($in6->sin6_addr.in6_u.u6_addr8), $p, comm); }
+  }
+}
